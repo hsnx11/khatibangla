@@ -1,0 +1,141 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function real() { return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous'; }
+    function hasProfile() { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    function role() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role; }
+    function isSuper() { return hasProfile() && role() == 'super_admin'; }
+    function isAdmin() { return hasProfile() && role() in ['super_admin','admin']; }
+    function isSeller() { return hasProfile() && role() == 'seller'; }
+    function isHelp() { return hasProfile() && role() in ['super_admin','admin','manager','support']; }
+    function isStaff() { return hasProfile() && role() in ['super_admin','admin','manager']; }
+    // When Cloud Functions order mode is ON (settings/site.serverOrders), clients can no longer create orders/touch stock.
+    function serverOrders() { return exists(/databases/$(database)/documents/settings/site) && get(/databases/$(database)/documents/settings/site).data.get('serverOrders', false) == true; }
+    function validProduct(d) {
+      return d.title is string && d.title.size() > 0 && d.title.size() <= 150
+        && d.price is number && d.price >= 0 && d.stock is int && d.stock >= 0
+        && d.status in ['published','draft','hidden'];
+    }
+
+    // First real account to register becomes super_admin (bootstrap marker is write-once).
+    match /meta/bootstrap {
+      allow read: if signedIn();
+      allow create: if real() && request.resource.data.uid == request.auth.uid;
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow create: if real() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name','email','phone','role','createdAt'])
+        && (request.resource.data.role == 'customer'
+          || (request.resource.data.role == 'super_admin'
+              && !exists(/databases/$(database)/documents/meta/bootstrap)
+              && getAfter(/databases/$(database)/documents/meta/bootstrap).data.uid == uid));
+      // Wallet/points/tier can ONLY be changed by Cloud Functions. Users edit name/phone; admins edit role/blocked.
+      allow update: if signedIn() && (
+        (request.auth.uid == uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','phone']))
+        || (isSuper() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role','blocked']))
+        || (isAdmin() && resource.data.role != 'super_admin' && request.resource.data.role != 'super_admin' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role','blocked'])));
+    }
+
+    match /settings/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /categories/{id} { allow read: if true; allow write: if isStaff(); }
+
+    match /products/{id} {
+      allow read: if resource.data.status == 'published' || isStaff() || (signedIn() && resource.data.sellerId == request.auth.uid);
+      allow create: if (isStaff() && validProduct(request.resource.data))
+        || (isSeller() && request.resource.data.sellerId == request.auth.uid && request.resource.data.status in ['pending','draft'] && validProduct(request.resource.data));
+      allow delete: if isStaff() || (isSeller() && resource.data.sellerId == request.auth.uid);
+      allow update: if (isStaff() && validProduct(request.resource.data))
+        // sellers: can never publish; editing sends the product back to review (or only change stock/price of a live one)
+        || (isSeller() && resource.data.sellerId == request.auth.uid && request.resource.data.sellerId == request.auth.uid && validProduct(request.resource.data)
+            && (request.resource.data.status in ['pending','draft','hidden']
+                || (request.resource.data.status == resource.data.status && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock','price','salePrice']))))
+        // checkout may ONLY lower stock (max 20 per write) and raise "sold"
+        || (signedIn() && !serverOrders() && resource.data.status == 'published'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock','sold'])
+            && request.resource.data.stock >= 0
+            && request.resource.data.stock <= resource.data.stock
+            && request.resource.data.stock >= resource.data.stock - 20);
+    }
+
+    match /orders/{no} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isStaff());
+      allow create: if signedIn() && !serverOrders() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.no == no && request.resource.data.status == 'pending'
+        && request.resource.data.items.size() > 0 && request.resource.data.items.size() <= 30
+        && request.resource.data.total is number && request.resource.data.total >= 0;
+      allow update: if isStaff();
+    }
+
+    // Public tracking: readable only by exact ID (no listing); phone is stored hashed.
+    match /tracks/{no} {
+      allow get: if true;
+      allow create: if signedIn() && !serverOrders() && request.resource.data.status == 'pending';
+      allow update: if isStaff();
+    }
+
+    match /coupons/{id} { allow read, write: if isStaff(); }
+    match /ledger/{id} { allow read: if signedIn() && (resource.data.uid == request.auth.uid || isStaff()); allow write: if false; }
+    match /topups/{id} {
+      allow create: if real() && request.resource.data.uid == request.auth.uid && request.resource.data.status == 'pending' && request.resource.data.amount is number && request.resource.data.amount > 0 && request.resource.data.amount <= 50000 && request.resource.data.keys().hasOnly(['uid','amount','method','trx','status','at']);
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isStaff());
+    }
+    match /notifications/{id} { allow read: if signedIn() && (resource.data.uid == request.auth.uid || resource.data.uid == 'all' || isStaff()); allow create: if isStaff(); }
+    match /sellers/{uid} {
+      allow read: if resource.data.status == 'approved' || (signedIn() && request.auth.uid == uid) || isStaff();
+      allow create: if real() && request.auth.uid == uid && request.resource.data.status == 'pending' && request.resource.data.keys().hasOnly(['shop','about','phone','address','payout','status','at']);
+      allow update: if isStaff() || (signedIn() && request.auth.uid == uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['shop','about','phone','address','payout']));
+    }
+    match /kyc/{uid} { allow create, read: if (real() && request.auth.uid == uid) || isStaff(); }
+    match /sellerOrders/{id} {
+      allow read: if signedIn() && (resource.data.sellerId == request.auth.uid || isStaff());
+      allow update: if isStaff() || (signedIn() && resource.data.sellerId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sstatus','courier','consignment']) && request.resource.data.sstatus in ['pending','packed','handed','shipped']);
+    }
+    match /payouts/{id} {
+      allow create: if signedIn() && request.resource.data.sellerId == request.auth.uid && request.resource.data.status == 'pending' && request.resource.data.amount is number && request.resource.data.amount > 0 && request.resource.data.keys().hasOnly(['sellerId','amount','account','status','at']) && exists(/databases/$(database)/documents/sellers/$(request.auth.uid)) && get(/databases/$(database)/documents/sellers/$(request.auth.uid)).data.status == 'approved';
+      allow read: if signedIn() && (resource.data.sellerId == request.auth.uid || isStaff());
+      allow update: if isStaff();
+    }
+    match /pages/{id} { allow read: if true; allow write: if isStaff(); }
+    match /subscribers/{id} {
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['email','at']) && request.resource.data.email is string && request.resource.data.email.size() < 121;
+      allow read: if isStaff();
+    }
+    match /kb/{id} { allow read: if true; allow write: if isStaff(); }
+    match /chats/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isHelp());
+      allow create: if signedIn() && request.auth.uid == uid && request.resource.data.uid == uid && request.resource.data.status == 'bot' && request.resource.data.keys().hasOnly(['uid','name','phone','status','last','updatedAt','needsHuman']);
+      allow update: if isHelp() || (signedIn() && request.auth.uid == uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','phone','status','last','updatedAt','needsHuman']) && request.resource.data.status in ['bot','human']);
+      match /msgs/{mid} {
+        allow read: if signedIn() && (request.auth.uid == uid || isHelp());
+        allow create: if signedIn() && request.resource.data.text is string && request.resource.data.text.size() <= 1500 && ((request.auth.uid == uid && request.resource.data.role in ['user','bot']) || (isHelp() && request.resource.data.role == 'agent'));
+        allow update: if signedIn() && request.auth.uid == uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fb']);
+      }
+    }
+    match /unanswered/{id} { allow create: if signedIn() && request.resource.data.keys().hasOnly(['q','at']) && request.resource.data.q is string && request.resource.data.q.size() <= 500; allow read, delete: if isHelp(); }
+    match /leads/{id} { allow create: if signedIn() && request.resource.data.keys().hasOnly(['name','phone','q','at']) && request.resource.data.phone.size() <= 20 && request.resource.data.name.size() <= 80; allow read, delete: if isHelp(); }
+    match /canned/{id} { allow read, write: if isHelp(); }
+    match /tickets/{id} {
+      allow create: if real() && request.resource.data.uid == request.auth.uid && request.resource.data.status == 'open' && request.resource.data.keys().hasOnly(['uid','subject','status','at','updatedAt','lastBy']) && request.resource.data.subject.size() <= 120;
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isHelp());
+      allow update: if isHelp() || (signedIn() && resource.data.uid == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt','lastBy']) && request.resource.data.status in ['open','closed']);
+      match /replies/{rid} {
+        allow read: if signedIn() && (get(/databases/$(database)/documents/tickets/$(id)).data.uid == request.auth.uid || isHelp());
+        allow create: if signedIn() && request.resource.data.text is string && request.resource.data.text.size() <= 2000 && ((request.resource.data.by == 'user' && getAfter(/databases/$(database)/documents/tickets/$(id)).data.uid == request.auth.uid) || (request.resource.data.by == 'staff' && isHelp()));
+      }
+    }
+    match /reviews/{id} {
+      allow create: if real() && request.resource.data.uid == request.auth.uid && request.resource.data.status == 'pending' && request.resource.data.rating is int && request.resource.data.rating >= 1 && request.resource.data.rating <= 5 && request.resource.data.text.size() <= 500 && request.resource.data.keys().hasOnly(['productId','uid','name','rating','text','status','at']);
+      allow read: if resource.data.status == 'approved' || (signedIn() && resource.data.uid == request.auth.uid) || isHelp();
+      allow update, delete: if isHelp();
+    }
+    match /questions/{id} {
+      allow create: if real() && request.resource.data.uid == request.auth.uid && request.resource.data.status == 'pending' && request.resource.data.a == '' && request.resource.data.q.size() <= 300 && request.resource.data.keys().hasOnly(['productId','uid','name','q','a','status','at']);
+      allow read: if resource.data.status == 'approved' || (signedIn() && resource.data.uid == request.auth.uid) || isHelp();
+      allow update, delete: if isHelp();
+    }
+    match /logs/{id} { allow create: if isStaff(); allow read: if isAdmin(); }
+  }
+}

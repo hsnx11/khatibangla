@@ -65,3 +65,16 @@ Settings → **Download backup (JSON)**. To update the site, replace files and p
 - **Free-plan images** are stored inside Firestore (≈30–40 KB each). Fine for a start; move to Storage or an image host as the catalog grows.
 - Customer upazilas are typed, not picked from a list. Admin screens are English-only.
 - Content Security Policy: add one at your domain/CDN level once you have one; a wrong meta CSP breaks Firebase login, so it is not shipped untested.
+
+## More troubleshooting (Phases 2–4)
+| Problem | Fix |
+|---|---|
+| `functions/not-found` or CORS error at checkout | Functions not deployed, or `functionsRegion` in `config.js` differs from `REGION` in `functions/index.js`. Or turn "server-side orders" off. |
+| `permission-denied` on checkout after enabling server orders | Expected for old cached pages: hard refresh. Rules now block browser-created orders. |
+| SSLCommerz page opens but order stays pending | IPN/URL: set "Public site URL" in Settings and check `SSL_LIVE`/store credentials; see Functions logs. |
+| Coupon/wallet/points boxes missing | They only show when "Use server-side orders" is ticked. |
+| Chat widget does not appear | "Show the chat widget" is off in Settings, or `config.js` was not redeployed. |
+| Bot says "can't answer right now" | `aiProxyUrl` empty/wrong, origin not in `ALLOWED_ORIGIN`, or Gemini key/model invalid (check `npx wrangler tail`). |
+| Seller cannot add products | Seller not approved (Admin → Sellers), or rules not republished. |
+| "The query requires an index" | Run `firebase deploy --only firestore:indexes` or click the console link. |
+Docs per phase: `PHASE2.md`, `PHASE3.md`, `PHASE4.md`; feature status: `FEATURES.md`.
